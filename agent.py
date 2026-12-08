@@ -1,22 +1,49 @@
 """
 Agente Brasil Escondido - Descobre lugares pouco conhecidos do Brasil e envia por email.
-Roda diariamente via GitHub Actions.
+Roda diariamente via GitHub Actions. Custo: R$0,00/mes.
+- Gemini 2.0 Flash (gratis: 15 RPM, 1M tokens/dia)
+- Gmail SMTP (gratis)
+- GitHub Actions (gratis para repos publicos, 2000 min/mes privados)
 """
 
 import json
 import os
 import smtplib
-import sys
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
 
-import anthropic
+import google.generativeai as genai
 
 SENT_PLACES_FILE = Path(__file__).parent / "sent_places.json"
 EMAIL_TO = "wender.mezini@gmail.com"
 EMAIL_FROM = "wender.mezini@gmail.com"
+
+PLACE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "nome": {"type": "string"},
+        "estado": {"type": "string"},
+        "cidade_proxima": {"type": "string"},
+        "descricao": {"type": "string"},
+        "porque_ir": {"type": "string"},
+        "melhor_epoca": {"type": "string"},
+        "como_chegar": {"type": "string"},
+        "curiosidade": {"type": "string"},
+        "tipo": {
+            "type": "string",
+            "enum": [
+                "natureza", "historico", "cultural", "praia", "serra",
+                "caverna", "cachoeira", "comunidade", "gastronomico", "outro",
+            ],
+        },
+    },
+    "required": [
+        "nome", "estado", "cidade_proxima", "descricao",
+        "porque_ir", "melhor_epoca", "como_chegar", "curiosidade", "tipo",
+    ],
+}
 
 
 def load_sent_places() -> list[str]:
@@ -32,96 +59,48 @@ def save_sent_places(places: list[str]) -> None:
 
 
 def generate_place(sent_places: list[str]) -> dict:
-    client = anthropic.Anthropic()
+    genai.configure(api_key=os.environ["GEMINI_API_KEY"])
 
-    already_sent = "\n".join(f"- {p}" for p in sent_places[-200:]) if sent_places else "Nenhum ainda."
-
-    response = client.messages.create(
-        model="claude-haiku-4-5",
-        max_tokens=2048,
-        output_config={
-            "format": {
-                "type": "json_schema",
-                "schema": {
-                    "type": "object",
-                    "properties": {
-                        "nome": {"type": "string"},
-                        "estado": {"type": "string"},
-                        "cidade_proxima": {"type": "string"},
-                        "descricao": {"type": "string"},
-                        "porque_ir": {"type": "string"},
-                        "melhor_epoca": {"type": "string"},
-                        "como_chegar": {"type": "string"},
-                        "curiosidade": {"type": "string"},
-                        "tipo": {
-                            "type": "string",
-                            "enum": [
-                                "natureza",
-                                "historico",
-                                "cultural",
-                                "praia",
-                                "serra",
-                                "caverna",
-                                "cachoeira",
-                                "comunidade",
-                                "gastronomico",
-                                "outro",
-                            ],
-                        },
-                    },
-                    "required": [
-                        "nome",
-                        "estado",
-                        "cidade_proxima",
-                        "descricao",
-                        "porque_ir",
-                        "melhor_epoca",
-                        "como_chegar",
-                        "curiosidade",
-                        "tipo",
-                    ],
-                    "additionalProperties": False,
-                },
-            }
-        },
-        system="""Voce e um especialista em turismo brasileiro, focado em lugares POUCO CONHECIDOS e fora do circuito turistico tradicional.
+    model = genai.GenerativeModel(
+        "gemini-2.0-flash",
+        system_instruction="""Voce e um especialista em turismo brasileiro, focado em lugares POUCO CONHECIDOS e fora do circuito turistico tradicional.
 
 Regras:
 - O lugar NAO pode ser capital de estado
-- O lugar NAO pode ser destino turistico famoso (ex: Bonito, Jericoacoara, Fernando de Noronha, Gramado, etc.)
+- O lugar NAO pode ser destino turistico famoso (ex: Bonito, Jericoacoara, Fernando de Noronha, Gramado, Chapada Diamantina, Lencois Maranhenses, etc.)
 - Prefira vilas, distritos, comunidades, trilhas, cachoeiras, serras e lugares que a maioria dos brasileiros nunca ouviu falar
 - Seja especifico: de o nome exato do lugar, nao apenas a regiao
 - A descricao deve ter 3-4 frases ricas em detalhes
 - "porque_ir" deve ser convincente e pessoal
 - "como_chegar" deve ser pratico com referencia a cidade grande mais proxima
-- Varie os estados e tipos de lugar a cada dia""",
-        messages=[
-            {
-                "role": "user",
-                "content": f"""Me sugira UM lugar escondido e pouco conhecido no Brasil para eu descobrir hoje ({datetime.now().strftime('%d/%m/%Y')}).
+- Varie os estados e tipos de lugar a cada dia
+- Responda APENAS com o JSON, sem markdown, sem code blocks""",
+        generation_config=genai.GenerationConfig(
+            response_mime_type="application/json",
+            response_schema=PLACE_SCHEMA,
+            temperature=1.0,
+        ),
+    )
+
+    already_sent = "\n".join(f"- {p}" for p in sent_places[-200:]) if sent_places else "Nenhum ainda."
+
+    response = model.generate_content(
+        f"""Me sugira UM lugar escondido e pouco conhecido no Brasil para eu descobrir hoje ({datetime.now().strftime('%d/%m/%Y')}).
 
 Lugares ja enviados (NAO repita nenhum destes):
 {already_sent}
 
-Escolha um lugar completamente diferente dos anteriores, de preferencia em outro estado e de outro tipo.""",
-            }
-        ],
+Escolha um lugar completamente diferente dos anteriores, de preferencia em outro estado e de outro tipo."""
     )
 
-    return json.loads(response.content[0].text)
+    return json.loads(response.text)
 
 
 def build_email_html(place: dict) -> str:
     tipo_emoji = {
-        "natureza": "🌿",
-        "historico": "🏛️",
-        "cultural": "🎭",
-        "praia": "🏖️",
-        "serra": "⛰️",
-        "caverna": "🕳️",
-        "cachoeira": "💧",
-        "comunidade": "🏘️",
-        "gastronomico": "🍽️",
+        "natureza": "🌿", "historico": "🏛️", "cultural": "🎭",
+        "praia": "🏖️", "serra": "⛰️", "caverna": "🕳️",
+        "cachoeira": "💧", "comunidade": "🏘️", "gastronomico": "🍽️",
         "outro": "📍",
     }
     emoji = tipo_emoji.get(place["tipo"], "📍")
@@ -187,7 +166,7 @@ def build_email_html(place: dict) -> str:
     </div>
   </div>
   <div class="footer">
-    Gerado por IA com Claude | Agente Brasil Escondido<br>
+    Gerado por IA com Gemini Flash | Agente Brasil Escondido<br>
     Voce recebe este email diariamente as 8h (BRT)
   </div>
 </div>
@@ -216,7 +195,7 @@ def main():
     sent_places = load_sent_places()
     print(f"📋 {len(sent_places)} lugares ja enviados")
 
-    print("🤖 Gerando lugar com Claude...")
+    print("🤖 Gerando lugar com Gemini Flash...")
     place = generate_place(sent_places)
     print(f"📍 Lugar escolhido: {place['nome']} - {place['estado']}")
 
